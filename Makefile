@@ -19,6 +19,7 @@ PORT   ?= 8000
 PRODUCTION_DIR := build/standard
 DEBUG_DIR      := build/serial
 OPINIONATED_DIR := build/opinionated
+TEST_DIR        := build/tests
 
 # `make flash` target selection: production | debug | opinionated.
 # Opinionated is the default because it is the only variant whose reboot and
@@ -32,7 +33,7 @@ FLASH_DIR_debug       := $(DEBUG_DIR)
 FLASH_DIR_opinionated := $(OPINIONATED_DIR)
 FLASH_SUFFIX_opinionated := -opinionated
 
-.PHONY: all build production debug opinionated flash deploy deploy-debug deploy-opinionated serve clean distclean
+.PHONY: all build production debug opinionated test flash deploy deploy-debug deploy-opinionated serve clean distclean
 
 all: build
 
@@ -65,6 +66,15 @@ opinionated:
 		-DVERSION=$(VERSION) \
 		-DOPINIONATED=ON
 	cmake --build $(OPINIONATED_DIR)
+
+## Host unit tests: firmware logic built with the native compiler against fake
+## SDK/TinyUSB headers -- no Pico SDK, no ARM toolchain, no hardware. See tests/.
+##   make test
+##   build/tests/ds4_tests wake      # only cases whose name contains "wake"
+test:
+	cmake -S tests -B $(TEST_DIR) -G $(GENERATOR)
+	cmake --build $(TEST_DIR)
+	ctest --test-dir $(TEST_DIR) --output-on-failure
 
 ## Build $(VARIANT), then run the full BOOTSEL track on the attached dongle:
 ## reboot into BOOTSEL (or wait for the button), copy the .uf2, confirm the
@@ -110,4 +120,4 @@ clean:
 	cmake --build $(OPINIONATED_DIR) --target clean 2>/dev/null || true
 
 distclean:
-	rm -rf $(PRODUCTION_DIR) $(DEBUG_DIR) $(OPINIONATED_DIR)
+	rm -rf $(PRODUCTION_DIR) $(DEBUG_DIR) $(OPINIONATED_DIR) $(TEST_DIR)

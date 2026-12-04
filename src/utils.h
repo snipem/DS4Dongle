@@ -11,6 +11,7 @@
 
 #include "hci_cmd.h"
 #include "pico/platform/sections.h"
+#include "crc32.h"
 
 inline const char *opcode_to_str(const uint16_t opcode) {
     switch (opcode) {
@@ -93,60 +94,6 @@ inline const char *opcode_to_str(const uint16_t opcode) {
         default:
             return "UNKNOWN_OPCODE";
     }
-}
-
-inline constexpr uint32_t crc32_table_entry(uint32_t index) {
-    for (unsigned bit = 0; bit < 8; ++bit) {
-        index = (index >> 1) ^ (0xEDB88320 & -(index & 1));
-    }
-    return index;
-}
-
-inline constexpr auto make_crc32_table() {
-    std::array<uint32_t, 256> table{};
-    for (uint32_t i = 0; i < table.size(); ++i) {
-        table[i] = crc32_table_entry(i);
-    }
-    return table;
-}
-
-inline constexpr std::array<uint32_t, 256> __not_in_flash("crc32_lookup_table")
-crc32_lookup_table = make_crc32_table();
-
-inline uint32_t crc32_seeded(const uint8_t *data, size_t size, const uint32_t seed) {
-    uint32_t crc = ~seed;
-
-    while (size--) {
-        crc = (crc >> 8) ^ crc32_lookup_table[(crc ^ *data++) & 0xff];
-    }
-
-    return ~crc;
-}
-
-inline uint32_t crc32(const uint8_t* data, size_t size) {
-    return crc32_seeded(data, size, 0xEADA2D49); // 0xA2 seed
-}
-
-inline void fill_output_report_checksum(uint8_t* outputData,size_t len)
-{
-    uint32_t crc = crc32(outputData, len - 4);
-    outputData[len - 4] = (crc >> 0) & 0xFF;
-    outputData[len - 3] = (crc >> 8) & 0xFF;
-    outputData[len - 2] = (crc >> 16) & 0xFF;
-    outputData[len - 1] = (crc >> 24) & 0xFF;
-}
-
-inline uint32_t crc32_feature(const uint8_t *data, std::size_t size) {
-    // https://github.com/rafaelvaloto/Dualsense-Multiplatform/blob/main/Source/Private/GCore/Utils/CR32.cpp
-    return crc32_seeded(data, size, 0x2060efc3); // 0x53 seed
-}
-
-inline void fill_feature_report_checksum(uint8_t *data, const size_t len) {
-    uint32_t crc = crc32_feature(data,len - 4);
-    data[len - 4] = (crc >> 0) & 0xFF;
-    data[len - 3] = (crc >> 8) & 0xFF;
-    data[len - 2] = (crc >> 16) & 0xFF;
-    data[len - 1] = (crc >> 24) & 0xFF;
 }
 
 /*enum PowerState : uint8_t {

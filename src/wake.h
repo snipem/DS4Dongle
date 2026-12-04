@@ -14,6 +14,8 @@ void wake_on_bt_input(const uint8_t *hid_input, uint16_t len);
 void wake_on_bt_disconnect(void);
 void wake_task(void);
 void wake_note_usb_reconnect(void);
+// The host completed a gamepad input report (tud_hid_report_complete_cb, instance 0).
+void wake_on_host_read(void);
 #else
 static inline void wake_init(void) {}
 static inline void wake_on_bt_connect(void) {}
@@ -21,6 +23,7 @@ static inline void wake_on_bt_input(const uint8_t *, uint16_t) {}
 static inline void wake_on_bt_disconnect(void) {}
 static inline void wake_task(void) {}
 static inline void wake_note_usb_reconnect(void) {}
+static inline void wake_on_host_read(void) {}
 #endif
 
 #endif //DS5_BRIDGE_WAKE_H

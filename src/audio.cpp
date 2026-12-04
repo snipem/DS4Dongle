@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include "utils.h"
+#include "ds4_proto.h"
 #include "pico/multicore.h"
 #include "pico/flash.h"
 #include "pico/time.h"
@@ -43,18 +44,14 @@ extern "C" {
 #define SBC_FRAME_LEN     112 // dual channel, bitpool 25
 #define FRAMES_PER_REPORT 4
 #define REPORT_SIZE       462 // 0x17 report incl. trailing CRC-32
-// Audio header byte (report offset 5): target of the SBC payload.
-#define AUDIO_TARGET_SPEAKER 0x02
-#define AUDIO_TARGET_HEADSET 0x24
-
 // Headset mic (BT input report 0x13, reverse-engineered 2026-07-14): one SBC
 // frame per report at offset 82 (after the 0xA1 transport byte, report id,
 // 2 header bytes, 71-byte state block and a 7-byte audio header), zero-padded
 // to the fixed report size. SBC header 9c 31 1d = 16 kHz mono, 16 blocks,
 // 8 subbands, loudness, bitpool 29 -> 66-byte frames, 128 samples = 8 ms.
-#define MIC_SBC_FRAME_LEN 66
-#define MIC_SBC_SCAN_FROM 75 // audio header start; frame is found by 0x9C syncword
-#define MIC_PCM_SAMPLES   128 // mono 16 kHz samples per frame
+// Layout constants and the frame scanner live in ds4_proto.h.
+#define MIC_SBC_FRAME_LEN ds4::MIC_SBC_FRAME_LEN
+#define MIC_PCM_SAMPLES   ds4::MIC_PCM_SAMPLES
 
 static bool plug_headset = false;
 static bool mic_active = false; // host has opened the mic IN interface (alt != 0)
@@ -126,17 +123,15 @@ void audio_usb_itf_reset() {
 void __not_in_flash_func(audio_mic_bt_data)(const uint8_t *data, uint16_t len) {
     static uint32_t frames = 0, last_log_ms = 0;
     if (!mic_active || get_config().mic_select == 3) return;
-    for (uint16_t i = MIC_SBC_SCAN_FROM; i + MIC_SBC_FRAME_LEN <= len - 4; i++) {
-        // Match the full frame header (16 kHz mono 16/8 loudness, bitpool
-        // 29), not just the syncword: a lone 0x9C also occurs inside SBC
-        // payloads and a misaligned frame wedges the decoder.
-        if (data[i] != 0x9C || data[i + 1] != 0x31 || data[i + 2] != 0x1D) continue;
+    // Full-header match, not just the syncword (see ds4::mic_next_sbc_frame);
+    // keep scanning in case a report ever carries more than one frame.
+    for (int i = ds4::mic_next_sbc_frame(data, len, ds4::MIC_SBC_SCAN_FROM); i >= 0;
+         i = ds4::mic_next_sbc_frame(data, len, i + MIC_SBC_FRAME_LEN)) {
         if (queue_is_full(&mic_sbc_fifo)) {
             queue_try_remove(&mic_sbc_fifo, NULL);
         }
         queue_try_add(&mic_sbc_fifo, data + i);
         frames++;
-        i += MIC_SBC_FRAME_LEN - 1; // in case a report ever carries more than one frame
     }
     const uint32_t now = to_ms_since_boot(get_absolute_time());
     if (now - last_log_ms >= 2000) {
@@ -164,10 +159,7 @@ static void __not_in_flash_func(audio_bt_task)() {
         while (queue_try_remove(&sbc_fifo, NULL)) {}
         return;
     }
-    const uint8_t target =
-            (cfg.speaker_select == 2 || (cfg.speaker_select == 0 && plug_headset))
-                ? AUDIO_TARGET_HEADSET
-                : AUDIO_TARGET_SPEAKER;
+    const uint8_t target = ds4::audio_target(cfg.speaker_select, plug_headset);
 
     uint8_t pkt[REPORT_SIZE]{};
     pkt[0] = 0x17;
@@ -175,7 +167,7 @@ static void __not_in_flash_func(audio_bt_task)() {
     // Audio header; carry the mic-enable bits so the mic keeps streaming
     // while speaker audio is active (the controller sends one mic report per
     // received output report).
-    pkt[2] = 0xA0 | (ds4_get_output_hdr2() & 0x07);
+    pkt[2] = ds4::audio_report_hdr2(ds4_get_output_hdr2());
     pkt[3] = frame_counter & 0xFF;
     pkt[4] = (frame_counter >> 8) & 0xFF;
     pkt[5] = target;
@@ -321,9 +313,7 @@ static void mic_handle_pcm(int16_t *data, int num_samples, int num_channels,
         return; // unexpected format; drop
     }
     mic_pcm_block block;
-    for (int i = 0; i < MIC_PCM_SAMPLES; i++) {
-        block.data[i] = data[i * 2];
-    }
+    ds4::mic_pcm_destride(data, block.data);
     if (queue_is_full(&mic_pcm_fifo)) {
         queue_try_remove(&mic_pcm_fifo, NULL);
     }

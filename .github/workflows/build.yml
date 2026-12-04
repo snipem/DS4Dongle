@@ -19,6 +19,24 @@ env:
   ARM_TOOLCHAIN_PATH: ${{ github.workspace }}/arm-toolchain
 
 jobs:
+  test:
+    name: Host unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build python3 build-essential
+
+      - name: Build and run (ASan + UBSan)
+        run: |
+          cmake -S tests -B build/tests -G Ninja -DDS4_TESTS_SANITIZE=ON
+          cmake --build build/tests
+          ctest --test-dir build/tests --output-on-failure
+
   build:
     name: Build ${{ matrix.name }}
     runs-on: ubuntu-latest
