@@ -14,11 +14,13 @@
 #include "l2cap.h"
 #include "pico/cyw43_arch.h"
 #include "utils.h"
+#include "ds4_proto.h"
 #include "bsp/board_api.h"
 #include "classic/sdp_server.h"
 #include "config.h"
 #include "usb.h"
 #include "wake.h"
+#include "xinput.h"
 #include "pico/util/queue.h"
 #if ENABLE_BATT_LED
 #include "battery_led.h"
@@ -66,6 +68,7 @@ struct send_element {
 };
 
 absolute_time_t inactive_time = 0; // 手柄长时间静默
+static ds4::ActivityRef inactive_ref; // last input that counted as activity (see ds4::input_activity)
 
 // Neutral DS4 BT input report (0x11): centered sticks, released hat (0x08),
 // no buttons. Fed to the data callback on disconnect so the cached USB input
@@ -454,7 +457,7 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             // while the host is suspended -- hiding then re-showing re-enumerates, and a USB
             // re-connect wakes a sleeping host. Defer the hide until the host is awake.
             if (!get_config().enable_wake && !tud_suspended()) {
-                tud_disconnect();
+                usb_bus_disconnect();
             }
 #endif
             gap_connectable_control(1);
@@ -503,13 +506,7 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
             if (packet[1] != 0x11 || size < 13 || get_config().inactive_time == 0) {
                 return;
             }
-            if (packet[4] < 120 || packet[4] > 140 ||
-                packet[5] < 120 || packet[5] > 140 ||
-                packet[6] < 120 || packet[6] > 140 ||
-                packet[7] < 120 || packet[7] > 140 ||
-                packet[8] != 0x08 || packet[9] != 0x00 ||
-                (packet[10] & 0x03) != 0x00 ||
-                packet[11] != 0x00 || packet[12] != 0x00) {
+            if (ds4::input_activity(packet + ds4::BT_INPUT_HDR_LEN, inactive_ref)) {
                 inactive_time = get_absolute_time();
             } else if (absolute_time_diff_us(inactive_time, get_absolute_time()) >
                        static_cast<int64_t>(get_config().inactive_time) * 60 * 1000 * 1000) {
@@ -530,11 +527,10 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
                 if (await_first_feature) {
                     printf("Connected DS4 Controller\n");
                     await_first_feature = false;
-#if !ENABLE_SERIAL
-                    // don't re-enumerate while the host is suspended -- it would wake a sleeping host
-                    usb_audio_latch_exposure(); // decide now whether this enumeration carries audio
-                    if (!tud_suspended()) tud_connect();
-#endif
+                    // Picks the USB persona (DS4, or Xbox 360 with Cross held) from
+                    // the next input report, then enumerates -- see usb.cpp.
+                    xinput_reset_output();
+                    usb_on_controller_ready();
                 }
             }
 #if ENABLE_VERBOSE
@@ -579,6 +575,7 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
                         cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, true);
                     }
                     inactive_time = get_absolute_time();
+                    inactive_ref.valid = false;
 
                     printf("Init DualShock 4\n");
 
@@ -743,7 +740,7 @@ void init_feature() {
 // Output 0x11 header byte 2: bit7 EnableAudio, bit5 always-set, bits 0-2
 // EnableMic (per controllers.fandom.com DS4 Data Structures). Overridable at
 // runtime (0xF6 func 0x07) for the mic-enable research.
-static uint8_t ds4_out_hdr2 = 0x20;
+static uint8_t ds4_out_hdr2 = ds4::OUT_HDR2_BASE;
 
 void ds4_set_output_hdr2(uint8_t v) {
     ds4_out_hdr2 = v;
@@ -758,34 +755,23 @@ uint8_t ds4_get_output_hdr2() {
 // The header only takes effect with the next output report, so send a
 // no-op one immediately.
 void ds4_enable_mic(bool on) {
-    ds4_set_output_hdr2(on ? 0x24 : 0x20);
-    // Carry a mic volume with the enable: VolumeMic 0x00 has "special
-    // behavior" (psdevwiki) and the enable was only seen to take effect on
-    // an output that also set volumes. 0x40 is max gain: a real DS4 v2 runs
-    // its mic hot (near full-scale output), so a lower value reads as
-    // quieter than the real pad.
-    uint8_t payload[31]{};
-    payload[0] = 0x40;  // EnableVolumeMicUpdate
-    payload[20] = on ? 0x40 : 0x00; // VolumeMic (0x01..0x40)
+    ds4_set_output_hdr2(ds4::output_hdr2(on));
+    // Carry a mic volume with the enable (max gain: a real DS4 v2 runs its mic
+    // hot, near full-scale output). See ds4::mic_enable_payload.
+    uint8_t payload[ds4::OUT_PAYLOAD_LEN];
+    ds4::mic_enable_payload(on, payload);
     ds4_output(payload, sizeof(payload));
 }
 
 void ds4_output(const uint8_t *payload, uint16_t payload_len) {
-    uint8_t pkt[78]{}; // 0x11 report: 74 data + 4 CRC
-    pkt[0] = 0x11;
-    pkt[1] = 0xC0; // HID + CRC
-    pkt[2] = ds4_out_hdr2;
-    if (payload_len > 71) payload_len = 71;
-    memcpy(pkt + 3, payload, payload_len);
+    uint8_t pkt[ds4::BT_OUTPUT_LEN];
+    ds4::bt_output_report(ds4_out_hdr2, payload, payload_len, pkt);
     bt_write(pkt, sizeof(pkt));
 }
 
 void ds4_set_led(uint8_t r, uint8_t g, uint8_t b) {
-    uint8_t payload[31]{};
-    payload[0] = 0x02; // enable LED
-    payload[5] = r;
-    payload[6] = g;
-    payload[7] = b;
+    uint8_t payload[ds4::OUT_PAYLOAD_LEN];
+    ds4::led_payload(r, g, b, payload);
     ds4_output(payload, sizeof(payload));
 }
 
@@ -794,10 +780,7 @@ void ds4_set_led(uint8_t r, uint8_t g, uint8_t b) {
 // ds4_enable_mic owns the mic gain, and updating it here would let a host
 // speaker-volume change stomp it to 0 and mute the headset mic mid-session.
 void ds4_set_volume(uint8_t left, uint8_t right, uint8_t speaker) {
-    uint8_t payload[31]{};
-    payload[0] = 0xB0; // update headset L/R (0x10/0x20) + speaker (0x80) only
-    payload[18] = left;
-    payload[19] = right;
-    payload[21] = speaker;
+    uint8_t payload[ds4::OUT_PAYLOAD_LEN];
+    ds4::volume_payload(left, right, speaker, payload);
     ds4_output(payload, sizeof(payload));
 }

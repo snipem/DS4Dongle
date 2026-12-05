@@ -137,6 +137,83 @@ cmake --build build
 `-DENABLE_SERIAL=ON -DENABLE_VERBOSE=ON` builds the debug variant;
 `-DOPINIONATED=ON` (or `make opinionated`) builds the opinionated variant.
 
+## Testing
+
+```sh
+make test          # or: cmake -S tests -B build/tests -G Ninja && cmake --build build/tests && ctest --test-dir build/tests
+build/tests/ds4_tests wake     # only the cases whose name contains "wake"; -v shows firmware printf output
+```
+
+Host unit tests build the firmware logic with the **native** compiler (gcc/clang,
+MinGW on Windows). They don't need the Pico SDK, the ARM toolchain or a
+controller. The firmware sources compile unchanged: headers in `tests/fakes/`
+stand in for `tusb.h`, `pico/time.h`, `pico/sync.h` and the rest, and route
+every hardware call into one fake (`tests/fakes/fake_hw.h`). The tests drive
+that fake: a manual clock, USB bus state (suspended, mounted, endpoint ready),
+and the config. They then check what the firmware did: keyboard reports sent,
+controller power-offs, volume bytes pushed, re-enumerations. CI runs the suite
+under ASan and UBSan on every push and PR (`test` job in
+`.github/workflows/build.yml`).
+
+Pure protocol logic lives in `src/ds4_proto.h` (report layouts, BT↔USB
+translations, output-report builders, mic SBC framing) and `src/crc32.h`. Config
+defaults and validation live in `src/config_rules.cpp`. These are written so the
+firmware and the tests share the same code.
+
+### What is covered
+
+COVERAGE_TABLE
+
+Each historical bug below has a test that fails if the bug comes back. This was
+checked by putting each bug back into the source and confirming the suite goes
+red:
+
+| Commit | Mistake / protocol misunderstanding | Test |
+|---|---|---|
+| `55e5548` | Touch guard read offset 33 (touch timestamp) instead of 32 (`num_touch_reports`), so ~100% of input was dropped during mic sessions | `input: touch guard reads num_touch_reports at offset 32…` |
+| `a191a54` | Duplex variants of 0x12–0x19 carry a non-0x11 state block (`num_touch_reports=213`) | `input: malformed duplex state blocks are dropped…` |
+| `b4e8f18` | Gyro calibration words: BT is all-plus-then-all-minus, USB is interleaved per axis. The mapping had them backwards, so gyro read ~300x too high and yaw was inverted | `calibration: …` (2 cases) |
+| `043c450` | 0xA3 firmware info is 45 bytes over BT and 48 over USB. Without padding, tools flagged the dongle as a "clone" | `feature: 0xA3 firmware info is zero-padded…` |
+| `5dd7f90` | The host volume update also set mic volume = 0, which silently muted the headset mic | `output: host volume changes never touch the mic gain` |
+| `4f4887f`, `98af665` | Mic enable is header bit 2 (0x24) plus a mic-volume update at max gain. Speaker reports must carry the mic bits too | `output: mic enable…`, `audio: speaker reports keep the mic-enable bits` |
+| `a191a54` | A bare 0x9C syncword also appears inside SBC payloads, and one misaligned frame wedged the decoder | `mic: only a full 9c 31 1d header starts a frame…` + 3 framing cases |
+| `fba2c0c` | bluedroid returns mono PCM with stride 2, so the mic played at half speed | `mic: decoded PCM is read with stride 2` |
+| `32fa88b` | GET_CUR recomputed the volume instead of echoing the last SET. Linux flagged the mixer as "sticky" and pinned it at max | `usb volume: GET_CUR returns exactly the last SET_CUR…` |
+| `2b6f5ea`, `d6c7245` | The DS4 amp is linear at 1 dB/byte and saturates at byte 80 (not 87, not 100) | `usb volume: advertised -73..-1 dB maps linearly onto DS4 bytes 20..80…` |
+| `c1cea4f`, `c9871ce` | USB volume ranges must match a real DS4 v2 byte for byte. Mic CUR was seeded out of range | `usb volume: advertised ranges…`, `usb volume: mic GET_CUR is inside…` |
+| `c9871ce`, `a347c35`, `a76a346` | Vanilla defaults must stay stock: 250 Hz, no wake. A version bump resets old configs | `config: blank flash -> vanilla defaults…`, `config: a different config_version…` |
+| `284a25a` | A host in S3 may reset the port instead of suspending it, so the controller was never powered off. `wake_on_bt_disconnect()` was never called | `power-off: unconfigured device…`, `power-off: never without a controller link` |
+| — | Bits 2–7 of byte 6 are a report counter, not buttons (wake, PS shortcut, idle detection) | `wake: the report counter in byte 6…`, `ps shortcut: the report counter…`, `input: byte 6 counter bits…` |
+| — | Deliberate USB reconnects (FUNC_RECONNECT, jack follow) look like a suspend and must not power the controller off | `power-off: deliberate USB reconnect…` |
+| — | Linux sometimes leaves REMOTE_WAKEUP unset, so a forced DCD wake is needed. Windows re-sleeps without a second F15 | `wake: Linux quirk…`, `wake: button press while suspended…` |
+| `99a3da6` | Jack-follow re-enumeration: 300 ms debounce, 150 ms bus-down gap, never while suspended | `jack follow: …` (5 cases) |
+| `cef7a0c`, `241e5c6` | `Config_body` is described three times (firmware, `config_tool.py`, `config_web.html`). Drift silently shifts every later field | `tests/test_config_layout.py` (ctest `config_layout_contract`) |
+
+### What is not covered (still needs a controller)
+
+- BTstack/HCI/L2CAP handling, pairing and reconnects (`bt.cpp` outside the
+  helpers it calls). The tests would only exercise their own mocks.
+- The audio pipeline's timing: SBC encode/decode, the inter-core queues, the
+  ISO IN jitter buffer, and the mic keepalive. The open mic under-clock during
+  duplex audio (TODO.md) is in this group. Pulling the keepalive decision out
+  into a pure function would make it testable.
+- USB descriptors. Their lengths are checked by `static_assert`s at compile
+  time, but byte-identity to a real DS4 v2 is only verified against a capture.
+- Real host behaviour: Windows wake-and-resleep, PipeWire, Steam. The tests
+  encode the behaviour observed so far; they can't discover new quirks.
+
+### Adding a test
+
+- **A protocol fact or report layout:** add a helper to `src/ds4_proto.h`, call
+  it from the firmware, and pin the bytes down in `tests/test_ds4_proto.cpp`.
+- **A state machine in a module that touches hardware:** add the missing calls
+  to `tests/fakes/`, then `#include "../src/<module>.cpp"` in the test file
+  (see `test_wake.cpp`). That gives access to the module's file-static state.
+  If you add a static to that module, reset it in the test's `*_test_reset()`.
+- **A bug fixed on hardware:** add a test that fails without the fix and name
+  the commit in the test name, so the next regression leads straight to the
+  history.
+
 ## Debugging
 
 The debug firmware (`ds4-bridge-debug.uf2`, or a `-DENABLE_SERIAL=ON` build)

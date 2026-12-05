@@ -9,6 +9,7 @@
 #include "bt.h"
 #include "button_functions.h"
 #include "utils.h"
+#include "ds4_proto.h"
 #include "audio.h"
 #include "usb.h"
 #if ENABLE_DEBUG
@@ -27,6 +28,8 @@
 #endif
 #include "config.h"
 #include "cmd.h"
+#include "xinput.h"
+#include "xinput_proto.h"
 #if ENABLE_BATT_LED
 #include "battery_led.h"
 #endif
@@ -47,7 +50,36 @@ uint8_t interrupt_in_data[63] = {
 critical_section_t report_cs;
 volatile bool report_dirty = false;
 
+// Xbox 360 persona: the same state cache, translated to an XInput report.
+// Sent whenever the IN endpoint is idle and (at 1 kHz) only when a fresh BT
+// report arrived, so the host always reads the newest state within one poll.
+static void __not_in_flash_func(xinput_loop)() {
+    if (!xinput_ready()) return;
+    uint8_t state[63];
+    if (get_config().polling_rate_mode != 2) {
+        memcpy(state, interrupt_in_data, sizeof(state));
+        xinput_send_state(state);
+        return;
+    }
+    critical_section_enter_blocking(&report_cs);
+    const bool fresh = report_dirty;
+    if (fresh) {
+        memcpy(state, interrupt_in_data, sizeof(state));
+        report_dirty = false;
+    }
+    critical_section_exit(&report_cs);
+    if (fresh && !xinput_send_state(state)) {
+        critical_section_enter_blocking(&report_cs);
+        report_dirty = true;
+        critical_section_exit(&report_cs);
+    }
+}
+
 void __not_in_flash_func(interrupt_loop)() {
+    if (usb_xbox_mode()) {
+        xinput_loop();
+        return;
+    }
     if (!tud_hid_ready()) return;
 
     // TODO: Refactor for better code reuse
@@ -107,23 +139,30 @@ void __not_in_flash_func(on_bt_data)(CHANNEL_TYPE channel, uint8_t *data, uint16
     if (channel == INTERRUPT && len >= 4 + 63 && data[1] >= 0x12 && data[1] <= 0x19) {
         audio_mic_bt_data(data, len);
     }
+    // The basic 0x01 report (before the 0x05 read switches the controller to
+    // 0x11) shares the state layout at offset 2: only Cross is needed from it,
+    // for the persona choice at connect.
+    if (channel == INTERRUPT && len >= 2 + 7 && data[1] == 0x01) {
+        usb_note_controller_input(xinput::cross_held(data + 2));
+    }
     if (channel == INTERRUPT && len >= 4 + 63 && data[1] >= 0x11 && data[1] <= 0x19) {
         // During duplex audio some report variants were seen with a state
         // block that is NOT 0x11-layout (hid-playstation rejected the
         // forwarded reports with num_touch_reports=213). Only forward states
         // that pass a touch-count sanity check; audio parsing above is
         // unaffected. num_touch_reports is at payload offset 32.
-        if (data[1] != 0x11 && data[4 + 32] > 4) {
+        if (!ds4::state_forwardable(data[1], data + 4)) {
             return;
         }
-        // Battery/ext byte: bit5 = headset plugged into the controller jack.
-        set_headset((data[4 + 29] & 0x20) != 0);
+        set_headset(ds4::headset_plugged(data + 4));
+        usb_note_controller_input(xinput::cross_held(data + 4));
 
         // Wake-on-PS must observe every BT input report regardless of polling
         // mode (see wake.cpp).
         wake_on_bt_input(data + 4, len - 4);
         #ifdef ENABLE_WAKE_HID
-        ps_shortcut_tick(data + 4, len - 4);
+        // The Xbox persona's Guide button opens the Game Bar natively.
+        if (!usb_xbox_mode()) ps_shortcut_tick(data + 4, len - 4);
         #endif
 
         if (get_config().polling_rate_mode != 2) {
@@ -144,31 +183,13 @@ void __not_in_flash_func(on_bt_data)(CHANNEL_TYPE channel, uint8_t *data, uint16
     }
 }
 
-// Translate the BT calibration feature report (0x05) into USB (0x02) layout.
-// The six gyro plus/minus calibration words are grouped all-plus-then-all-minus
-// (pitch+, yaw+, roll+, pitch-, yaw-, roll-) over BT, but interleaved per axis
-// (pitch+, pitch-, yaw+, yaw-, roll+, roll-) over USB (see hid-playstation
-// dualshock4_get_calibration_data). `bt` points at the payload after the report
-// id. Bias words (bytes 0-5) and accel words (bytes 18-35) share the same
-// layout on both transports, so the memcpy handles them; only the gyro range
-// words need reordering.
-static void ds4_calib_bt_to_usb(const uint8_t *bt, uint8_t *usb) {
-    memcpy(usb, bt, 36);
-    usb[6] = bt[6];   usb[7] = bt[7];   // gyro pitch plus
-    usb[8] = bt[12];  usb[9] = bt[13];  // gyro pitch minus
-    usb[10] = bt[8];  usb[11] = bt[9];  // gyro yaw plus
-    usb[12] = bt[14]; usb[13] = bt[15]; // gyro yaw minus
-    usb[14] = bt[10]; usb[15] = bt[11]; // gyro roll plus
-    usb[16] = bt[16]; usb[17] = bt[17]; // gyro roll minus
-}
-
 // Invoked when received GET_REPORT control request
 // Application must fill buffer report's content and return its length.
 // Return zero will cause the stack to STALL request
 uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t *buffer,
                                uint16_t reqlen) {
 #ifdef ENABLE_WAKE_HID
-    if (itf == 1) {
+    if (itf == usb_kbd_hid_instance()) {
         if (reqlen >= 8) {
             memset(buffer, 0, 8);
             return 8;
@@ -194,19 +215,13 @@ uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t
         uint8_t mac[6], host[6];
         bt_get_controller_mac(mac);
         bt_get_local_mac(host);
-        memset(buffer, 0, 15);
-        // MAC byte order is reversed (LSB first) in the report.
-        for (int i = 0; i < 6; i++) buffer[i] = mac[5 - i];
-        buffer[6] = 0x08;
-        buffer[7] = 0x25;
-        buffer[8] = 0x00;
-        for (int i = 0; i < 6; i++) buffer[9 + i] = host[5 - i];
+        ds4::feature_12(mac, host, buffer);
         return 15;
     }
     if (report_id == 0x81 && reqlen >= 6) {
         uint8_t mac[6];
         bt_get_controller_mac(mac);
-        for (int i = 0; i < 6; i++) buffer[i] = mac[5 - i];
+        ds4::feature_81(mac, buffer);
         return 6;
     }
 
@@ -215,34 +230,19 @@ uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t
     if (report_id == 0x02) {
         std::vector<uint8_t> calib = get_feature_data(0x05, 41);
         // Cached vector: [0x05][36 bytes calibration][CRC-32]
-        if (calib.size() < 1 + 36 || reqlen < 36) {
+        if (calib.size() < 1 + ds4::CALIB_LEN || reqlen < ds4::CALIB_LEN) {
             return 0;
         }
-        ds4_calib_bt_to_usb(calib.data() + 1, buffer);
-        return 36;
+        ds4::calib_bt_to_usb(calib.data() + 1, buffer);
+        return ds4::CALIB_LEN;
     }
 
     // Everything else: forward to the controller under the same report id.
     // BT feature responses carry a trailing CRC-32 that USB must not see.
-    std::vector<uint8_t> feature_data = get_feature_data(report_id, reqlen);
-    if (feature_data.size() <= 1 + 4) {
-        return 0;
-    }
-    uint16_t payload_len = feature_data.size() - 1 - 4;
-    if (payload_len > reqlen) payload_len = reqlen;
-    memcpy(buffer, feature_data.data() + 1, payload_len);
-
-    // 0xA3 firmware info: the BT payload is 3 bytes shorter than the USB
-    // report. hid-playstation ("expected 49 got 45") and the dualshock-tools
-    // clone check both require the full 48+id bytes; every field they parse
-    // (build date, hw/sw versions, all < offset 0x2d) fits in the BT payload,
-    // so zero-pad the tail.
-    constexpr uint16_t A3_USB_PAYLOAD_LEN = 48;
-    if (report_id == 0xA3 && payload_len < A3_USB_PAYLOAD_LEN && reqlen >= A3_USB_PAYLOAD_LEN) {
-        memset(buffer + payload_len, 0, A3_USB_PAYLOAD_LEN - payload_len);
-        payload_len = A3_USB_PAYLOAD_LEN;
-    }
-    return payload_len;
+    // BT feature responses carry a trailing CRC-32 that USB must not see, and
+    // 0xA3 needs padding to its USB length (see ds4::feature_bt_to_usb).
+    const std::vector<uint8_t> feature_data = get_feature_data(report_id, reqlen);
+    return ds4::feature_bt_to_usb(report_id, feature_data.data(), feature_data.size(), buffer, reqlen);
 }
 
 bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
@@ -267,7 +267,7 @@ bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_reques
 void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t const *buffer,
                            uint16_t bufsize) {
 #ifdef ENABLE_WAKE_HID
-    if (itf == 1) {
+    if (itf == usb_kbd_hid_instance()) {
         // Drop keyboard SET_REPORT (host LED state).
         return;
     }
@@ -294,24 +294,14 @@ void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t rep
     // INTERRUPT OUT: USB output report 0x05 (rumble/LED/flash) maps 1:1 onto
     // BT report 0x11 bytes 3.. -- forward the payload as-is.
     if (report_id == 0 && bufsize >= 2 && buffer[0] == 0x05) {
-        uint8_t payload[31]{};
-        uint16_t n = bufsize - 1;
-        if (n > sizeof(payload)) n = sizeof(payload);
-        memcpy(payload, buffer + 1, n);
-        if (get_config().lock_volume) {
-            payload[0] &= 0x0F; // strip the volume-enable flag bits
-        }
+        uint8_t payload[ds4::OUT_PAYLOAD_LEN];
+        ds4::usb_output_to_payload(buffer + 1, bufsize - 1, get_config().lock_volume, payload);
         ds4_output(payload, sizeof(payload));
     }
     // SET_REPORT path (report id in the request, buffer = payload only).
     if (report_id == 0x05) {
-        uint8_t payload[31]{};
-        uint16_t n = bufsize;
-        if (n > sizeof(payload)) n = sizeof(payload);
-        memcpy(payload, buffer, n);
-        if (get_config().lock_volume) {
-            payload[0] &= 0x0F;
-        }
+        uint8_t payload[ds4::OUT_PAYLOAD_LEN];
+        ds4::usb_output_to_payload(buffer, bufsize, get_config().lock_volume, payload);
         ds4_output(payload, sizeof(payload));
     }
 }
@@ -331,7 +321,7 @@ int main() {
     tusb_init(BOARD_TUD_RHPORT, &dev_init);
 #if !ENABLE_SERIAL
     sleep_ms(150);
-    tud_disconnect();
+    usb_bus_disconnect();
 #endif
     board_init_after_tusb();
 #if ENABLE_SERIAL

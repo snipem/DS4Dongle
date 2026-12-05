@@ -27,6 +27,8 @@
 #include "tusb.h"
 #include "config.h"
 #include "usb.h"
+#include "xinput.h"
+#include "xinput_proto.h"
 
 #ifndef ENABLE_SERIAL
 #define ENABLE_SERIAL 0
@@ -127,8 +129,20 @@ tusb_desc_device_t desc_device =
 // Invoked when received GET DEVICE DESCRIPTOR
 // Application return pointer to descriptor
 uint8_t const *tud_descriptor_device_cb(void) {
-    desc_device.idProduct = 0x09CC; // DualShock 4 v2 (CUH-ZCT2)
     desc_device.iSerialNumber = get_config().enable_usb_sn ? 0x03 : 0x00;
+    if (usb_xbox_mode()) {
+        // Wired Xbox 360 controller. USB 2.1 always: the BOS carries the
+        // XUSB10 compatible ID that binds Windows' xusb22 driver to the XInput
+        // interface inside this composite device.
+        desc_device.idVendor = xinput::VID;
+        desc_device.idProduct = xinput::PID;
+        desc_device.bcdDevice = xinput::BCD_DEVICE;
+        desc_device.bcdUSB = 0x0210;
+        return reinterpret_cast<uint8_t const *>(&desc_device);
+    }
+    desc_device.idVendor = 0x054C;
+    desc_device.idProduct = 0x09CC; // DualShock 4 v2 (CUH-ZCT2)
+    desc_device.bcdDevice = 0x0100;
     // USB 2.1 (so the host requests the BOS / MS OS 2.0 selective-suspend opt-in)
     // only when wake is enabled AND the audio function is on the bus -- the
     // opt-in exists to stop the audio function from blocking selective suspend,
@@ -455,9 +469,14 @@ uint8_t descriptor_configuration[] = {
 TU_VERIFY_STATIC(CONFIG_DESC_LEN_BASE == CONFIG_DESC_HDR_LEN + CONFIG_DESC_LEN_AUDIO + CONFIG_DESC_LEN_HID,
                  "audio/HID block lengths do not add up to the base configuration descriptor");
 
-// Scratch for the audio-less variant of the configuration descriptor, built on
-// demand from descriptor_configuration above.
-static uint8_t descriptor_configuration_no_audio[CONFIG_DESC_LEN_TOTAL - CONFIG_DESC_LEN_AUDIO];
+// The Xbox persona's configuration: descriptor_configuration with the DS4 HID
+// interface block swapped for the XInput interface (same interface number,
+// so the audio function and everything after it are untouched).
+static uint8_t descriptor_configuration_xbox[CONFIG_DESC_LEN_TOTAL - CONFIG_DESC_LEN_HID + XINPUT_ITF_DESC_LEN];
+
+// Scratch for the audio-less variant of either configuration descriptor,
+// built on demand (the Xbox one is the larger).
+static uint8_t descriptor_configuration_no_audio[sizeof(descriptor_configuration_xbox) - CONFIG_DESC_LEN_AUDIO];
 
 // Invoked when received GET CONFIGURATION DESCRIPTOR
 // Application return pointer to descriptor
@@ -491,7 +510,23 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
     descriptor_configuration[2] = (uint8_t) (total & 0xFF);                  // wTotalLength lo
     descriptor_configuration[3] = (uint8_t) (total >> 8);                    // wTotalLength hi
     descriptor_configuration[4] = kbd ? ITF_NUM_TOTAL : (ITF_NUM_TOTAL - 1); // bNumInterfaces
-    if (usb_audio_exposed()) return descriptor_configuration;
+
+    uint8_t *cfg = descriptor_configuration;
+    uint16_t cfg_total = total;
+    if (usb_xbox_mode()) {
+        constexpr uint16_t gamepad_at = CONFIG_DESC_HDR_LEN + CONFIG_DESC_LEN_AUDIO;
+        const uint16_t after = (uint16_t) (total - gamepad_at - CONFIG_DESC_LEN_HID);
+        cfg = descriptor_configuration_xbox;
+        memcpy(cfg, descriptor_configuration, gamepad_at);
+        // A real 360 pad polls at 4 ms; the faster modes keep their rate.
+        xinput_itf_descriptor(cfg + gamepad_at, ITF_NUM_HID, bInterval == 0x05 ? 0x04 : bInterval);
+        memcpy(cfg + gamepad_at + XINPUT_ITF_DESC_LEN,
+               descriptor_configuration + gamepad_at + CONFIG_DESC_LEN_HID, after);
+        cfg_total = (uint16_t) (gamepad_at + XINPUT_ITF_DESC_LEN + after);
+        cfg[2] = (uint8_t) (cfg_total & 0xFF);
+        cfg[3] = (uint8_t) (cfg_total >> 8);
+    }
+    if (usb_audio_exposed()) return cfg;
 
     // Jack empty (audio_follow_jack, see usb.cpp): serve the same descriptor
     // with the audio function cut out, so the host enumerates a plain gamepad
@@ -500,16 +535,15 @@ uint8_t const *tud_descriptor_configuration_cb(uint8_t index) {
     // after the audio block must be the HID interface descriptor. If an edit to
     // descriptor_configuration ever moves that, serve the full descriptor
     // rather than a malformed one.
-    if (descriptor_configuration[CONFIG_DESC_HDR_LEN + CONFIG_DESC_LEN_AUDIO + 1] != TUSB_DESC_INTERFACE) {
+    if (cfg[CONFIG_DESC_HDR_LEN + CONFIG_DESC_LEN_AUDIO + 1] != TUSB_DESC_INTERFACE) {
         printf("[USB] audio block length mismatch -- keeping the audio function\n");
-        return descriptor_configuration;
+        return cfg;
     }
 
     uint8_t *out = descriptor_configuration_no_audio;
-    const uint16_t tail = (uint16_t) (total - CONFIG_DESC_HDR_LEN - CONFIG_DESC_LEN_AUDIO);
-    memcpy(out, descriptor_configuration, CONFIG_DESC_HDR_LEN);
-    memcpy(out + CONFIG_DESC_HDR_LEN,
-           descriptor_configuration + CONFIG_DESC_HDR_LEN + CONFIG_DESC_LEN_AUDIO, tail);
+    const uint16_t tail = (uint16_t) (cfg_total - CONFIG_DESC_HDR_LEN - CONFIG_DESC_LEN_AUDIO);
+    memcpy(out, cfg, CONFIG_DESC_HDR_LEN);
+    memcpy(out + CONFIG_DESC_HDR_LEN, cfg + CONFIG_DESC_HDR_LEN + CONFIG_DESC_LEN_AUDIO, tail);
     const uint16_t no_audio_total = (uint16_t) (CONFIG_DESC_HDR_LEN + tail);
     out[2] = (uint8_t) (no_audio_total & 0xFF); // wTotalLength lo
     out[3] = (uint8_t) (no_audio_total >> 8);   // wTotalLength hi
@@ -832,8 +866,9 @@ _Static_assert(sizeof(desc_hid_report_kbd) == 45, "keyboard report descriptor le
 // Descriptor contents must exist long enough for transfer to complete
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t itf) {
 #ifdef ENABLE_WAKE_HID
-    // HID instance 1 is the wake-only boot keyboard added by ENABLE_WAKE_HID.
-    if (itf == 1) return desc_hid_report_kbd;
+    // The wake-only boot keyboard added by ENABLE_WAKE_HID: HID instance 1, or
+    // 0 as the Xbox persona (its gamepad is XInput, not HID).
+    if (itf == usb_kbd_hid_instance()) return desc_hid_report_kbd;
 #endif
     (void) itf;
     return desc_hid_report_ds4;
@@ -863,7 +898,8 @@ uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
     (void) langid;
     size_t chr_count;
 
-    string_desc_arr[2] = "Wireless Controller";
+    string_desc_arr[1] = usb_xbox_mode() ? "\xA9Microsoft Corporation" : "Sony Interactive Entertainment";
+    string_desc_arr[2] = usb_xbox_mode() ? "Controller" : "Wireless Controller";
 
     switch (index) {
         case STRID_LANGID:
@@ -891,7 +927,7 @@ uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid) {
 
             // Convert ASCII string into UTF-16
             for (size_t i = 0; i < chr_count; i++) {
-                _desc_str[1 + i] = str[i];
+                _desc_str[1 + i] = static_cast<uint8_t>(str[i]); // Latin-1 (the Xbox persona's (c))
             }
             break;
     }
@@ -940,7 +976,10 @@ uint8_t const desc_bos[] = {
     TUD_BOS_MS_OS_20_DESCRIPTOR(MS_OS_20_DESC_LEN, MS_OS_20_VENDOR_CODE)
 };
 
+static uint8_t const *bos_for_xbox();
+
 uint8_t const *tud_descriptor_bos_cb(void) {
+    if (usb_xbox_mode()) return bos_for_xbox();
     // BOS carries the MS OS 2.0 selective-suspend opt-in, only meaningful for wake
     // and only while the audio function is exposed (its registry property names
     // interface 0, which is the audio function). When either is off the device is
@@ -989,12 +1028,93 @@ TU_VERIFY_STATIC(sizeof(desc_ms_os_20) == MS_OS_20_DESC_LEN, "MS OS 2.0 descript
 // Vendor-class control transfer hook. Windows reads BOS, sees the MS OS 2.0
 // platform capability, then issues this vendor request to fetch the
 // descriptor set itself.
+//--------------------------------------------------------------------+
+// Xbox persona: MS OS 2.0 set with the XUSB10 compatible ID.
+//
+// xusb22.inf matches USB\MS_COMP_XUSB10 (besides 045E:028E itself). In a
+// composite device the XInput interface is its own child devnode, so the
+// compatible ID is what reliably binds xusb22 to it -- without it Windows may
+// leave the interface driverless ("Unknown device", no XInput). Built at
+// request time: its shape follows the latched audio exposure and whether the
+// wake keyboard is present.
+//--------------------------------------------------------------------+
+
+#define MS_OS_20_COMPAT_ID_LEN 20
+static uint8_t desc_ms_os_20_xbox[10 + 8 + 8 + 62 + 8 + MS_OS_20_COMPAT_ID_LEN];
+static uint16_t desc_ms_os_20_xbox_len = 0;
+static uint8_t desc_bos_xbox[BOS_TOTAL_LEN];
+
+static void put16(uint8_t *&p, uint16_t v) {
+    *p++ = (uint8_t) (v & 0xFF);
+    *p++ = (uint8_t) (v >> 8);
+}
+
+static void build_ms_os_20_xbox() {
+    const uint8_t *cfg = tud_descriptor_configuration_cb(0);
+    const bool composite = cfg[4] > 1;
+    const bool audio = usb_audio_exposed();
+    const bool audio_ss = audio && get_config().enable_wake; // the DS4 persona's opt-in
+    const uint8_t xinput_itf = audio ? 3 : 0;                // ITF_NUM_HID, shifted when audio is cut
+
+    const uint16_t compat_fn_len = 8 + MS_OS_20_COMPAT_ID_LEN;
+    const uint16_t audio_fn_len = 8 + 62;
+    const uint16_t total = composite ? (uint16_t) (10 + 8 + (audio_ss ? audio_fn_len : 0) + compat_fn_len)
+                                     : (uint16_t) (10 + MS_OS_20_COMPAT_ID_LEN);
+    uint8_t *p = desc_ms_os_20_xbox;
+
+    put16(p, 0x000A);                                // Set header
+    put16(p, MS_OS_20_SET_HEADER_DESCRIPTOR);
+    *p++ = 0x00; *p++ = 0x00; *p++ = 0x03; *p++ = 0x06; // Windows 8.1+
+    put16(p, total);
+    if (composite) {
+        put16(p, 0x0008);                            // Configuration subset
+        put16(p, MS_OS_20_SUBSET_HEADER_CONFIGURATION);
+        *p++ = 0x00; *p++ = 0x00;
+        put16(p, (uint16_t) (total - 10));
+        if (audio_ss) {
+            put16(p, 0x0008);                        // Function subset: audio
+            put16(p, MS_OS_20_SUBSET_HEADER_FUNCTION);
+            *p++ = 0x00; *p++ = 0x00;
+            put16(p, audio_fn_len);
+            memcpy(p, desc_ms_os_20 + 26, 62);       // SelectiveSuspendEnabled = 1
+            p += 62;
+        }
+        put16(p, 0x0008);                            // Function subset: XInput
+        put16(p, MS_OS_20_SUBSET_HEADER_FUNCTION);
+        *p++ = xinput_itf; *p++ = 0x00;
+        put16(p, compat_fn_len);
+    }
+    put16(p, MS_OS_20_COMPAT_ID_LEN);                // Compatible ID "XUSB10"
+    put16(p, MS_OS_20_FEATURE_COMPATBLE_ID);
+    const uint8_t id[16] = {'X', 'U', 'S', 'B', '1', '0', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    memcpy(p, id, sizeof(id));
+    p += sizeof(id);
+    desc_ms_os_20_xbox_len = (uint16_t) (p - desc_ms_os_20_xbox);
+
+    const uint8_t bos[] = {
+        TUD_BOS_DESCRIPTOR(BOS_TOTAL_LEN, 1),
+        TUD_BOS_MS_OS_20_DESCRIPTOR(desc_ms_os_20_xbox_len, MS_OS_20_VENDOR_CODE)
+    };
+    static_assert(sizeof(bos) == sizeof(desc_bos_xbox));
+    memcpy(desc_bos_xbox, bos, sizeof(bos));
+}
+
+static uint8_t const *bos_for_xbox() {
+    build_ms_os_20_xbox();
+    return desc_bos_xbox;
+}
+
 bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t const *request) {
-    if (!get_config().enable_wake || !usb_audio_exposed()) return false;
+    const bool xbox = usb_xbox_mode();
+    if (!xbox && (!get_config().enable_wake || !usb_audio_exposed())) return false;
     if (stage != CONTROL_STAGE_SETUP) return true;
     if (request->bmRequestType_bit.type != TUSB_REQ_TYPE_VENDOR) return false;
     if (request->bRequest == MS_OS_20_VENDOR_CODE && request->wIndex == 7) {
         // wIndex == 7 -> MS_OS_20_DESCRIPTOR_INDEX
+        if (xbox) {
+            if (!desc_ms_os_20_xbox_len) build_ms_os_20_xbox();
+            return tud_control_xfer(rhport, request, desc_ms_os_20_xbox, desc_ms_os_20_xbox_len);
+        }
         return tud_control_xfer(rhport, request, (void *)(uintptr_t)desc_ms_os_20, sizeof(desc_ms_os_20));
     }
     return false;

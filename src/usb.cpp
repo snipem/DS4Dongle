@@ -11,8 +11,17 @@
 #include "pico/time.h"
 #include "config.h"
 #include "usb.h"
-#include "utils.h"
 #include "wake.h"
+#include "xinput_proto.h"
+
+#ifndef ENABLE_SERIAL
+#define ENABLE_SERIAL 0
+#endif
+// PS + Cross -> Xbox 360 persona: opinionated builds only (the vanilla build
+// stays a byte-identical DS4 v2). Overridable so the host tests can cover it.
+#ifndef USB_XBOX_PERSONA
+#define USB_XBOX_PERSONA OPINIONATED
+#endif
 
 uint8_t mute[2] = {}; // 0: SPEAKER(0x02) 1: MIC(0x05)
 // 0: SPEAKER(0x02) 1: MIC(0x05). Mic seed kept within the advertised
@@ -255,8 +264,11 @@ bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p
 }
 
 void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_t len) {
-    (void) instance;
+    (void) report;
     (void) len;
+    // The host read a gamepad report: it is alive (wake.cpp powers the controller off when not).
+    // (Xbox persona: instance 0 is the keyboard; xinput.cpp reports gamepad reads.)
+    if (instance == 0 && !usb_xbox_mode()) wake_on_host_read();
 }
 
 #ifndef ENABLE_WAKE_HID
@@ -292,6 +304,44 @@ bool audio_exposed = true;    // latched for the current enumeration
 uint32_t jack_change_ms = 0;  // first sighting of a not-yet-latched state, 0 = none pending
 uint32_t reconnect_at_ms = 0; // when to bring the bus back up after a hide/show, 0 = idle
 
+// --- Controller persona (DS4 / Xbox 360), see usb_on_controller_ready ---
+// How long to wait for the first full input report after the controller is
+// ready before deciding the persona from whatever was last seen.
+constexpr uint32_t PERSONA_DECIDE_TIMEOUT_MS = 500;
+bool xbox_mode = false;      // latched for the current enumeration
+bool xbox_target = false;    // persona the next (re)enumeration should use
+bool cross_held = false;     // Cross in the latest controller input report
+bool input_since_ready = false;
+uint32_t ready_at_ms = 0;    // controller ready, persona not decided yet; 0 = idle
+// Pull-up state. tud_connected() can't tell: it only clears on a real unplug,
+// not on tud_disconnect(). Serial builds never leave the bus.
+bool bus_attached = ENABLE_SERIAL;
+
+} // namespace
+
+void usb_bus_connect() {
+    bus_attached = true;
+    tud_connect();
+}
+
+void usb_bus_disconnect() {
+    bus_attached = false;
+    tud_disconnect();
+}
+
+namespace {
+
+// Drop off the bus for a re-enumeration; usb_audio_exposure_task brings it back
+// REENUM_GAP_MS later with fresh latches.
+void start_reenumeration(uint32_t now) {
+    wake_note_usb_reconnect(); // this disconnect is deliberate, not a host sleep
+    usb_audio_reset_volume_sync();
+    audio_usb_itf_reset();
+    usb_bus_disconnect();
+    reconnect_at_ms = now + REENUM_GAP_MS;
+    if (!reconnect_at_ms) reconnect_at_ms = 1;
+}
+
 // Should the audio function be visible, given the jack and the config right now?
 bool audio_exposure_target() {
     const Config_body &cfg = get_config();
@@ -301,6 +351,49 @@ bool audio_exposure_target() {
 }
 
 } // namespace
+
+bool usb_xbox_mode() {
+    return xbox_mode;
+}
+
+void usb_note_controller_input(bool cross) {
+    cross_held = cross;
+    if (ready_at_ms) input_since_ready = true;
+}
+
+void usb_on_controller_ready() {
+    const uint32_t now = to_ms_since_boot(get_absolute_time());
+    ready_at_ms = now ? now : 1;
+    input_since_ready = false;
+}
+
+// Decide the persona once the controller is up: Cross held while connecting
+// (PS + Cross) selects Xbox 360, a plain PS press the DS4. Then put the device
+// on the bus, or re-enumerate it when it is already there as the other persona.
+static void usb_persona_task(uint32_t now) {
+    if (ready_at_ms) {
+        if (!input_since_ready && now - ready_at_ms < PERSONA_DECIDE_TIMEOUT_MS) return;
+        ready_at_ms = 0;
+        xbox_target = USB_XBOX_PERSONA && cross_held;
+        // Nothing on the host drives the lightbar for an XInput pad: mark the
+        // persona with Xbox green (replaces the gold connect colour).
+        if (xbox_target) ds4_set_led(xinput::LED_R, xinput::LED_G, xinput::LED_B);
+        printf("[USB] Controller ready -- %s persona\n", xbox_target ? "Xbox 360" : "DualShock 4");
+        if (!bus_attached) {
+            xbox_mode = xbox_target;
+            usb_audio_latch_exposure(); // decide now whether this enumeration carries audio
+            // don't enumerate while the host is suspended -- it would wake a sleeping host
+            if (!tud_suspended()) usb_bus_connect();
+            return;
+        }
+    }
+    // On the bus as the other persona: re-enumerate, but not while the host
+    // sleeps (a reconnect would wake it) -- the switch then waits for the resume.
+    if (xbox_target != xbox_mode && bus_attached && !reconnect_at_ms && !tud_suspended()) {
+        printf("[USB] Re-enumerating as %s\n", xbox_target ? "Xbox 360" : "DualShock 4");
+        start_reenumeration(now);
+    }
+}
 
 bool usb_audio_exposed() {
     return audio_exposed;
@@ -318,17 +411,21 @@ void usb_audio_exposure_task() {
     if (reconnect_at_ms) {
         if (static_cast<int32_t>(now - reconnect_at_ms) < 0) return;
         reconnect_at_ms = 0;
+        xbox_mode = xbox_target;
         usb_audio_latch_exposure();
-        if (!tud_suspended()) tud_connect();
+        if (!tud_suspended()) usb_bus_connect();
         printf("[AUDIO] USB audio device %s\n", audio_exposed ? "exposed" : "hidden");
         return;
     }
+
+    usb_persona_task(now);
+    if (reconnect_at_ms) return;
 
     if (!get_config().audio_follow_jack) return;
     // Only while we are actually on the bus and the host is awake: a hidden
     // dongle (no controller) has nothing to re-enumerate, and a reconnect
     // during suspend would wake a sleeping host.
-    if (!tud_connected() || tud_suspended()) return;
+    if (!bus_attached || !tud_connected() || tud_suspended()) return;
 
     const bool target = audio_exposure_target();
     if (target == audio_exposed) {
@@ -344,10 +441,5 @@ void usb_audio_exposure_task() {
 
     printf("[AUDIO] Headset jack %s -- re-enumerating to %s the USB audio device\n",
            target ? "plugged" : "unplugged", target ? "show" : "hide");
-    wake_note_usb_reconnect(); // this disconnect is deliberate, not a host sleep
-    usb_audio_reset_volume_sync();
-    audio_usb_itf_reset();
-    tud_disconnect();
-    reconnect_at_ms = now + REENUM_GAP_MS;
-    if (!reconnect_at_ms) reconnect_at_ms = 1;
+    start_reenumeration(now);
 }

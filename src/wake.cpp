@@ -18,7 +18,7 @@
 #include "usb.h"
 
 
-#define WAKE_KBD_INSTANCE     1
+#define WAKE_KBD_INSTANCE     usb_kbd_hid_instance()
 #define WAKE_KEYCODE_F15      0x68
 // Post-resume timings tuned for "wake-and-resleep" Windows behavior: the host
 // resumes USB, but if no HID input is consumed during the brief wake window
@@ -35,6 +35,12 @@
 #define WAKE_RECONNECT_GRACE_US   5000000  // 5s: after a deliberate USB reconnect, ignore the
                                            // suspend it causes (it is not a host sleep).
                                            // Cleared early when the device re-mounts.
+#define WAKE_HOST_SILENT_US      20000000  // 20s: the host has not read a single gamepad input
+                                           // report. A running OS polls the HID endpoint
+                                           // non-stop; a PC that is shut down but still powers
+                                           // the port never does, and can leave us looking
+                                           // mounted and un-suspended. Long enough for a host
+                                           // to resume and enumerate after a PS wake.
 
 #ifdef WAKE_DEBUG
 #  define WAKE_DBG(fmt, ...) printf("[wake] " fmt "\n", ##__VA_ARGS__)
@@ -76,6 +82,8 @@ static uint8_t prev_b9 = 0x00;
 // When the host went away (0 = host present).
 static uint64_t host_gone_at_us = 0;
 static bool host_gone_fired = false;
+// Last time the host completed a gamepad input report (it is alive and reading).
+static volatile uint64_t last_host_read_us = 0;
 // BT controller link is up.
 static volatile bool controller_up = false;
 // During a deliberate USB reconnect, ignore the suspend it triggers until this time.
@@ -157,8 +165,13 @@ extern "C" void tud_suspend_cb(bool remote_wakeup_en) {
     WAKE_DBG("-> PENDING_PRESS");
 }
 
+void wake_on_host_read(void) {
+    last_host_read_us = time_us_64();
+}
+
 void wake_on_bt_connect(void) {
     controller_up = true;
+    last_host_read_us = time_us_64();   // give the host time to start reading
     host_gone_at_us = 0;   // give the fresh link time to enumerate on USB
     if (!get_config().enable_wake) return;
     critical_section_enter_blocking(&wake_cs);
@@ -241,7 +254,10 @@ void wake_task(void) {
     // un-configures us without ever calling tud_suspend_cb). Runs regardless of enable_wake --
     // it is a battery-save, not part of the wake-UP path. The debounce rides out brief hub
     // suspends and normal enumeration; a deliberate USB reconnect is covered by its grace window.
-    const bool host_gone = tud_suspended() || !tud_mounted();
+    // Bus state alone is not enough: a PC that is shut down but keeps the port powered can leave
+    // us mounted and un-suspended, so a host that has stopped reading reports also counts.
+    const bool host_silent = now - last_host_read_us >= WAKE_HOST_SILENT_US;
+    const bool host_gone = tud_suspended() || !tud_mounted() || host_silent;
     if (!controller_up || !host_gone || now < reconnect_until_us) {
         host_gone_at_us = 0;
         host_gone_fired = false;
@@ -249,7 +265,7 @@ void wake_task(void) {
         host_gone_at_us = now;
     } else if (!host_gone_fired && now - host_gone_at_us >= WAKE_POWEROFF_DEBOUNCE_US) {
         WAKE_DBG("host gone %s -> bt_power_off_controller()",
-                 tud_suspended() ? "(suspended)" : "(unconfigured)");
+                 tud_suspended() ? "(suspended)" : !tud_mounted() ? "(unconfigured)" : "(not reading)");
         bt_power_off_controller();
         // With wake on, fire once per absence: a controller that reconnects later is the
         // user pressing PS to wake the host. With wake off, re-check every debounce window

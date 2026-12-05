@@ -7,6 +7,11 @@
 
 #include <cstdint>
 
+constexpr uint32_t CONFIG_MAGIC = 0x66ccff00;
+// Bump to force-reset every stored config to defaults (also update
+// CONFIG_VERSION in tools/config_tool.py -- tests/test_config_layout.py checks).
+constexpr uint8_t CONFIG_VERSION = 6;
+
 struct __attribute__((packed)) Config_body {
     uint8_t config_version; // Config Version
     float haptics_gain; // [1.0,2.0]
@@ -42,5 +47,9 @@ bool config_save();
 Config_body& get_config();
 void set_config(const uint8_t *new_config, const uint16_t len);
 void config_valid();
+// Repair `config` in place: fix magic/size, reset the body to defaults on a
+// version change, and replace every out-of-range field with its default.
+// `opinionated` selects the opinionated build's defaults.
+void config_sanitize(Config &config, bool opinionated);
 void set_config(const Config_body &new_config);
 #endif //DS5_BRIDGE_CONFIG_H

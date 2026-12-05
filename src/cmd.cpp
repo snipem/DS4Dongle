@@ -121,10 +121,10 @@ void pico_cmd_set(uint8_t report_id, uint8_t const *buffer, uint16_t bufsize) {
     if (buffer[0] == 0x03) {
         printf("[CMD] Enter tud reconnect func\n");
         wake_note_usb_reconnect();   // this disconnect is intentional, not a host sleep
-        tud_disconnect();
+        usb_bus_disconnect();
         sleep_ms(150);
         usb_audio_latch_exposure();  // pick up a just-changed audio_follow_jack / jack state
-        tud_connect();
+        usb_bus_connect();
     }
     if (buffer[0] == 0x04) {
         printf("[CMD] Reboot into BOOTSEL\n");

@@ -4,7 +4,9 @@
 #include "class/hid/hid.h"
 #include "pico/time.h"
 
-#define PS_KBD_INSTANCE 1
+#include "usb.h"
+
+#define PS_KBD_INSTANCE usb_kbd_hid_instance()
 
 static bool ps_was_pressed       = false;
 static uint32_t ps_press_time    = 0;
