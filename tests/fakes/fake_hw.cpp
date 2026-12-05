@@ -76,6 +76,10 @@ Config_body &get_config() { return hw.config; }
 
 void bt_power_off_controller() { hw.power_off_calls++; }
 
+void ds4_set_led(uint8_t r, uint8_t g, uint8_t b) {
+    hw.leds.push_back({r, g, b});
+}
+
 void ds4_set_volume(uint8_t left, uint8_t right, uint8_t speaker) {
     hw.volumes.push_back({left, right, speaker});
 }

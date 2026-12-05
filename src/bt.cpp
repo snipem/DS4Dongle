@@ -20,6 +20,7 @@
 #include "config.h"
 #include "usb.h"
 #include "wake.h"
+#include "xinput.h"
 #include "pico/util/queue.h"
 #if ENABLE_BATT_LED
 #include "battery_led.h"
@@ -456,7 +457,7 @@ static void __not_in_flash_func(hci_packet_handler)(uint8_t packet_type, uint16_
             // while the host is suspended -- hiding then re-showing re-enumerates, and a USB
             // re-connect wakes a sleeping host. Defer the hide until the host is awake.
             if (!get_config().enable_wake && !tud_suspended()) {
-                tud_disconnect();
+                usb_bus_disconnect();
             }
 #endif
             gap_connectable_control(1);
@@ -526,11 +527,10 @@ static void __not_in_flash_func(l2cap_packet_handler)(uint8_t packet_type, uint1
                 if (await_first_feature) {
                     printf("Connected DS4 Controller\n");
                     await_first_feature = false;
-#if !ENABLE_SERIAL
-                    // don't re-enumerate while the host is suspended -- it would wake a sleeping host
-                    usb_audio_latch_exposure(); // decide now whether this enumeration carries audio
-                    if (!tud_suspended()) tud_connect();
-#endif
+                    // Picks the USB persona (DS4, or Xbox 360 with Cross held) from
+                    // the next input report, then enumerates -- see usb.cpp.
+                    xinput_reset_output();
+                    usb_on_controller_ready();
                 }
             }
 #if ENABLE_VERBOSE

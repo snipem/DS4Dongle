@@ -3,6 +3,8 @@
 // usb.cpp is included directly so its file-static state can be reset between
 // cases. If you add a static to usb.cpp, reset it in usb_test_reset() below.
 
+// Cover the PS + Cross persona switch (the firmware enables it in OPINIONATED builds).
+#define USB_XBOX_PERSONA 1
 #include "../src/usb.cpp"
 
 #include <vector>
@@ -24,6 +26,12 @@ void usb_test_reset() {
     audio_exposed = true;
     jack_change_ms = 0;
     reconnect_at_ms = 0;
+    xbox_mode = false;
+    xbox_target = false;
+    cross_held = false;
+    input_since_ready = false;
+    ready_at_ms = 0;
+    bus_attached = true;
 }
 
 tusb_control_request_t req(uint8_t bRequest, uint8_t ctrl, uint8_t entity, uint16_t wLength) {
@@ -276,4 +284,138 @@ TEST_CASE("jack follow: speaker pinned to built-in -> audio exposed without a he
     hw.headset = false;
     usb_audio_latch_exposure();
     CHECK(usb_audio_exposed());
+}
+
+// ---------------------------------------------------------------------------
+// Persona: PS + Cross connects as an Xbox 360 controller
+// ---------------------------------------------------------------------------
+
+namespace {
+// Persona cases start from a plugged headset (so jack-follow stays quiet) and
+// leave the DS4 persona behind: the wake / PS-shortcut tests pick the keyboard
+// HID instance from it.
+struct PersonaCase {
+    PersonaCase() {
+        usb_test_reset();
+        hw.headset = true;
+        usb_audio_latch_exposure();
+    }
+    ~PersonaCase() { usb_test_reset(); }
+};
+} // namespace
+
+TEST_CASE("persona: hidden dongle enumerates as DS4 on the first input after the controller is ready") {
+    PersonaCase pc;
+    bus_attached = false;
+    usb_on_controller_ready();
+    run_ms(5);
+    CHECK_EQ(hw.connect_calls, 0); // waits for an input report to read Cross from
+    usb_note_controller_input(false);
+    run_ms(1);
+    CHECK_EQ(hw.connect_calls, 1);
+    CHECK_EQ(hw.disconnect_calls, 0);
+    CHECK(!usb_xbox_mode());
+    CHECK_EQ(usb_kbd_hid_instance(), 1);
+    CHECK(hw.leds.empty()); // DS4 persona: the host drives the lightbar
+}
+
+TEST_CASE("persona: Cross held while connecting enumerates as Xbox 360") {
+    PersonaCase pc;
+    bus_attached = false;
+    usb_on_controller_ready();
+    usb_note_controller_input(true);
+    run_ms(1);
+    CHECK_EQ(hw.connect_calls, 1);
+    CHECK(usb_xbox_mode());
+    CHECK_EQ(usb_kbd_hid_instance(), 0); // no HID gamepad in front of the keyboard
+    REQUIRE(hw.leds.size() == 1);        // lightbar: faint Xbox green
+    CHECK_EQ(hw.leds[0].left, xinput::LED_R);
+    CHECK_EQ(hw.leds[0].right, xinput::LED_G);
+    CHECK_EQ(hw.leds[0].speaker, xinput::LED_B);
+}
+
+TEST_CASE("persona: no input report -> decides after the timeout from the last state seen") {
+    PersonaCase pc;
+    bus_attached = false;
+    usb_note_controller_input(true); // basic 0x01 report before the controller was ready
+    usb_on_controller_ready();
+    run_ms(499);
+    CHECK_EQ(hw.connect_calls, 0);
+    run_ms(1);
+    CHECK_EQ(hw.connect_calls, 1);
+    CHECK(usb_xbox_mode());
+}
+
+TEST_CASE("persona: already on the bus as the other persona -> re-enumerate (wake off: bus stayed up)") {
+    PersonaCase pc;
+    CHECK(!usb_xbox_mode());
+    usb_on_controller_ready();
+    usb_note_controller_input(true);
+    run_ms(1);
+    CHECK_EQ(hw.disconnect_calls, 1);
+    CHECK_EQ(hw.itf_reset_calls, 1);
+    CHECK(!usb_xbox_mode()); // latched only at the reconnect
+    run_ms(149);
+    CHECK_EQ(hw.connect_calls, 0);
+    run_ms(1);
+    CHECK_EQ(hw.connect_calls, 1);
+    CHECK(usb_xbox_mode());
+
+    // Same persona again on the next connect: nothing to do.
+    usb_on_controller_ready();
+    usb_note_controller_input(true);
+    run_ms(500);
+    CHECK_EQ(hw.disconnect_calls, 1);
+    CHECK_EQ(hw.connect_calls, 1);
+
+    // Plain PS press switches back.
+    usb_on_controller_ready();
+    usb_note_controller_input(false);
+    run_ms(200);
+    CHECK_EQ(hw.disconnect_calls, 2);
+    CHECK_EQ(hw.connect_calls, 2);
+    CHECK(!usb_xbox_mode());
+}
+
+TEST_CASE("persona: switch waits for the host to resume (a reconnect would wake it)") {
+    PersonaCase pc;
+    hw.suspended = true;
+    usb_on_controller_ready();
+    usb_note_controller_input(true);
+    run_ms(1000);
+    CHECK_EQ(hw.disconnect_calls, 0);
+    hw.suspended = false;
+    run_ms(200);
+    CHECK_EQ(hw.disconnect_calls, 1);
+    CHECK_EQ(hw.connect_calls, 1);
+    CHECK(usb_xbox_mode());
+}
+
+TEST_CASE("persona: Cross pressed later in play never switches the persona") {
+    PersonaCase pc;
+    usb_on_controller_ready();
+    usb_note_controller_input(false);
+    run_ms(10);
+    usb_note_controller_input(true);
+    run_ms(1000);
+    CHECK_EQ(hw.disconnect_calls, 0);
+    CHECK(!usb_xbox_mode());
+}
+
+TEST_CASE("persona: a jack re-enumeration keeps the Xbox persona") {
+    PersonaCase pc;
+    bus_attached = false;
+    hw.headset = false;
+    usb_audio_latch_exposure();
+    usb_on_controller_ready();
+    usb_note_controller_input(true);
+    run_ms(1);
+    CHECK(usb_xbox_mode());
+    CHECK(!usb_audio_exposed());
+    hw.headset = true;
+    run_ms(500);
+    CHECK_EQ(hw.disconnect_calls, 1);
+    CHECK_EQ(hw.connect_calls, 2);
+    CHECK(usb_audio_exposed());
+    CHECK(usb_xbox_mode());
 }

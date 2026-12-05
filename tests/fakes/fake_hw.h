@@ -52,6 +52,7 @@ struct FakeHw {
     std::vector<FakeHidReport> hid_reports;
     std::vector<FakeKbdReport> kbd_reports;
     std::vector<FakeVolume> volumes;
+    std::vector<FakeVolume> leds; // ds4_set_led(r, g, b) as {left=r, right=g, speaker=b}
     std::vector<uint8_t> ctrl_xfer; // last control-transfer response payload
     int ctrl_xfer_calls = 0;
 };

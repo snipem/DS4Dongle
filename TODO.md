@@ -190,3 +190,15 @@
   compression only at the last −56/−60 dB steps. All previous by-ear
   observations were taken with the byte pinned at max (sticky-volume bug)
   and are void.
+
+- **Possible improvement — extra buttons in the Xbox persona (PS + Cross).**
+  The Xbox 360 (XInput) report has no room for more buttons: the touchpad is
+  only its click -> Back, and finger position is dropped. Options, smallest
+  first:
+  - Split touchpad click: left half -> Back, right half -> Start.
+  - Separate small HID button box next to the XInput pad (touchpad zones as
+    extra buttons), bindable in games that accept any controller (MSFS).
+  - Emulate an Xbox Elite Series 2 (GIP protocol, xboxgip driver) for the
+    four paddles + Share button. Large rewrite of the Xbox persona; paddles
+    only reach games using GameInput (otherwise remapped by Xbox Accessories);
+    headset audio next to a GIP pad untested (it carries its own audio).

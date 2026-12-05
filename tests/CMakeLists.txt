@@ -20,6 +20,7 @@ add_executable(ds4_tests
         fakes/fake_hw.cpp
         ${SRC}/config_rules.cpp
         test_ds4_proto.cpp
+        test_xinput_proto.cpp
         test_config.cpp
         # These include the firmware .cpp directly so the tests can reset the
         # module's file-static state between cases.

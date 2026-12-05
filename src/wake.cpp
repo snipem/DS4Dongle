@@ -18,7 +18,7 @@
 #include "usb.h"
 
 
-#define WAKE_KBD_INSTANCE     1
+#define WAKE_KBD_INSTANCE     usb_kbd_hid_instance()
 #define WAKE_KEYCODE_F15      0x68
 // Post-resume timings tuned for "wake-and-resleep" Windows behavior: the host
 // resumes USB, but if no HID input is consumed during the brief wake window

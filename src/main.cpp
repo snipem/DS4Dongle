@@ -28,6 +28,8 @@
 #endif
 #include "config.h"
 #include "cmd.h"
+#include "xinput.h"
+#include "xinput_proto.h"
 #if ENABLE_BATT_LED
 #include "battery_led.h"
 #endif
@@ -48,7 +50,36 @@ uint8_t interrupt_in_data[63] = {
 critical_section_t report_cs;
 volatile bool report_dirty = false;
 
+// Xbox 360 persona: the same state cache, translated to an XInput report.
+// Sent whenever the IN endpoint is idle and (at 1 kHz) only when a fresh BT
+// report arrived, so the host always reads the newest state within one poll.
+static void __not_in_flash_func(xinput_loop)() {
+    if (!xinput_ready()) return;
+    uint8_t state[63];
+    if (get_config().polling_rate_mode != 2) {
+        memcpy(state, interrupt_in_data, sizeof(state));
+        xinput_send_state(state);
+        return;
+    }
+    critical_section_enter_blocking(&report_cs);
+    const bool fresh = report_dirty;
+    if (fresh) {
+        memcpy(state, interrupt_in_data, sizeof(state));
+        report_dirty = false;
+    }
+    critical_section_exit(&report_cs);
+    if (fresh && !xinput_send_state(state)) {
+        critical_section_enter_blocking(&report_cs);
+        report_dirty = true;
+        critical_section_exit(&report_cs);
+    }
+}
+
 void __not_in_flash_func(interrupt_loop)() {
+    if (usb_xbox_mode()) {
+        xinput_loop();
+        return;
+    }
     if (!tud_hid_ready()) return;
 
     // TODO: Refactor for better code reuse
@@ -108,6 +139,12 @@ void __not_in_flash_func(on_bt_data)(CHANNEL_TYPE channel, uint8_t *data, uint16
     if (channel == INTERRUPT && len >= 4 + 63 && data[1] >= 0x12 && data[1] <= 0x19) {
         audio_mic_bt_data(data, len);
     }
+    // The basic 0x01 report (before the 0x05 read switches the controller to
+    // 0x11) shares the state layout at offset 2: only Cross is needed from it,
+    // for the persona choice at connect.
+    if (channel == INTERRUPT && len >= 2 + 7 && data[1] == 0x01) {
+        usb_note_controller_input(xinput::cross_held(data + 2));
+    }
     if (channel == INTERRUPT && len >= 4 + 63 && data[1] >= 0x11 && data[1] <= 0x19) {
         // During duplex audio some report variants were seen with a state
         // block that is NOT 0x11-layout (hid-playstation rejected the
@@ -118,12 +155,14 @@ void __not_in_flash_func(on_bt_data)(CHANNEL_TYPE channel, uint8_t *data, uint16
             return;
         }
         set_headset(ds4::headset_plugged(data + 4));
+        usb_note_controller_input(xinput::cross_held(data + 4));
 
         // Wake-on-PS must observe every BT input report regardless of polling
         // mode (see wake.cpp).
         wake_on_bt_input(data + 4, len - 4);
         #ifdef ENABLE_WAKE_HID
-        ps_shortcut_tick(data + 4, len - 4);
+        // The Xbox persona's Guide button opens the Game Bar natively.
+        if (!usb_xbox_mode()) ps_shortcut_tick(data + 4, len - 4);
         #endif
 
         if (get_config().polling_rate_mode != 2) {
@@ -150,7 +189,7 @@ void __not_in_flash_func(on_bt_data)(CHANNEL_TYPE channel, uint8_t *data, uint16
 uint16_t tud_hid_get_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t *buffer,
                                uint16_t reqlen) {
 #ifdef ENABLE_WAKE_HID
-    if (itf == 1) {
+    if (itf == usb_kbd_hid_instance()) {
         if (reqlen >= 8) {
             memset(buffer, 0, 8);
             return 8;
@@ -228,7 +267,7 @@ bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_reques
 void tud_hid_set_report_cb(uint8_t itf, uint8_t report_id, hid_report_type_t report_type, uint8_t const *buffer,
                            uint16_t bufsize) {
 #ifdef ENABLE_WAKE_HID
-    if (itf == 1) {
+    if (itf == usb_kbd_hid_instance()) {
         // Drop keyboard SET_REPORT (host LED state).
         return;
     }
@@ -282,7 +321,7 @@ int main() {
     tusb_init(BOARD_TUD_RHPORT, &dev_init);
 #if !ENABLE_SERIAL
     sleep_ms(150);
-    tud_disconnect();
+    usb_bus_disconnect();
 #endif
     board_init_after_tusb();
 #if ENABLE_SERIAL

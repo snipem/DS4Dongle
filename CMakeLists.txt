@@ -122,6 +122,7 @@ add_executable(ds4-bridge
         src/usb_descriptors.cpp
         src/main.cpp
         src/usb.cpp
+        src/xinput.cpp
         src/audio.cpp
         src/bt.cpp
         src/button_functions.cpp
